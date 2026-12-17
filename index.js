@@ -9,10 +9,18 @@
 // Landscape: device landscape -> global landscape
 // Portrait:  device portrait -> global portrait -> device landscape -> global landscape
 // Nothing set: the host's own background is left alone.
+//
+// Brightness is a per-device setting. The page is dimmed with a CSS filter, but the bars
+// TauriTavern paints natively only know an image path, so there the background is swapped
+// for a dimmed copy stored in /user/files/.
 
-const VERSION = '0.3.6';
+const VERSION = '0.3.7';
 const LOCAL_KEY = 'device_background_v3';
 const SHARED_KEY = 'device_background';
+const MIN_BRIGHTNESS = 10;
+const COPY_PREFIX = 'device_background_'; // file names of the dimmed copies
+const MAX_COPIES = 6;
+const MAX_COPY_PIXELS = 16_000_000; // stay below the canvas limit of mobile WebViews
 const ORIENTATIONS = ['landscape', 'portrait'];
 const ORIENTATION_TITLE = { landscape: 'Landscape', portrait: 'Portrait' };
 
@@ -24,6 +32,7 @@ const STRINGS = {
         'Follow': '跟随',
         'follows': '跟随',
         'not set': '未设置',
+        'Brightness (this device)': '背景亮度（仅本设备）',
         'Override chat-locked backgrounds (this device)': '覆盖聊天锁定的背景（仅本设备）',
     },
 };
@@ -84,11 +93,13 @@ let target = 'landscape'; // which rectangle receives the next picked image
 let hostValue = '';
 let applying = false;
 let observer = null;
+let draggingBrightness = false;
 
 // ---------- state ----------
 
 function loadLocal() {
-    const defaults = { overrideChatLock: false, slots: emptySlots() };
+    // copies: dimmed images we uploaded, least recently used first: { source, level, path }
+    const defaults = { overrideChatLock: false, brightness: 100, copies: [], slots: emptySlots() };
     try {
         const raw = JSON.parse(localStorage.getItem(LOCAL_KEY) ?? '{}');
         return { ...defaults, ...raw, slots: { ...emptySlots(), ...(raw.slots ?? {}) } };
@@ -184,6 +195,171 @@ function followFile(orientation) {
     return orientation === 'portrait' ? global.landscape : null;
 }
 
+// ---------- brightness ----------
+
+const readyCopies = new Set(); // paths confirmed to load in this session
+const pendingCopies = new Set(); // `${level}|${source}` being prepared
+const failedCopies = new Set(); // same keys, not retried until the next reload
+
+// Only the native bars need a real file. Everywhere else the CSS filter does the job.
+const needsCopy = () => Boolean(hostBackdrop && hostWindow?.getWindowSnapshot?.());
+
+// The same-origin path behind a CSS url(), or null if there is nothing we can redraw.
+function sourcePath(cssValue) {
+    const match = /^url\(["']?(.*?)["']?\)$/.exec(cssValue ?? '');
+    if (!match) return null;
+    const url = new URL(match[1], location.href);
+    if (url.origin !== location.origin) return null;
+    if (/\.gif$/i.test(url.pathname)) return null; // a canvas copy would freeze the animation
+    return url.pathname + url.search;
+}
+
+const copyUrl = path => String(path).replace(/^\/+/, '');
+
+// Turns the wanted background into what #bg1 should actually get.
+function dimmed(image) {
+    const level = local.brightness;
+    if (level >= 100 || !image || image === 'none') return { image, filter: '', pending: false };
+
+    const viaFilter = { image, filter: `brightness(${level / 100})`, pending: draggingBrightness };
+    const source = needsCopy() ? sourcePath(image) : null;
+    if (!source || draggingBrightness) return viaFilter;
+
+    const index = local.copies.findIndex(copy => copy.source === source && copy.level === level);
+    const copy = local.copies[index];
+    if (copy && readyCopies.has(copy.path)) {
+        if (index !== local.copies.length - 1) {
+            local.copies.push(...local.copies.splice(index, 1));
+            saveLocal();
+        }
+        return { image: `url("${copyUrl(copy.path)}")`, filter: '', pending: false };
+    }
+
+    const key = `${level}|${source}`;
+    if (failedCopies.has(key)) return viaFilter;
+    prepareCopy(key, source, level);
+    return { ...viaFilter, pending: true };
+}
+
+async function prepareCopy(key, source, level) {
+    if (pendingCopies.has(key)) return;
+    pendingCopies.add(key);
+    try {
+        let copy = local.copies.find(item => item.source === source && item.level === level);
+        if (copy) {
+            try {
+                await loadImage(copyUrl(copy.path));
+            } catch {
+                // Removed behind our back (cleanup, sync): make a new one.
+                local.copies = local.copies.filter(item => item !== copy);
+                copy = null;
+            }
+        }
+        if (!copy) {
+            copy = { source, level, path: await uploadCopy(await renderDimmed(source, level)) };
+            local.copies.push(copy);
+            saveLocal();
+            await loadImage(copyUrl(copy.path)); // so the swap does not flash
+        }
+        readyCopies.add(copy.path);
+    } catch (error) {
+        failedCopies.add(key);
+        console.warn('[device-background] could not prepare a dimmed copy', source, error);
+        toastr.warning(String(error?.message ?? error), 'Device Background');
+    } finally {
+        pendingCopies.delete(key);
+    }
+    apply();
+    pruneCopies();
+}
+
+function loadImage(url) {
+    return new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error(`failed to load ${url}`));
+        image.src = url;
+    });
+}
+
+async function renderDimmed(source, level) {
+    const image = await loadImage(source);
+    const { naturalWidth: width, naturalHeight: height } = image;
+    const scale = Math.min(1, Math.sqrt(MAX_COPY_PIXELS / (width * height)));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+
+    const paint = canvas.getContext('2d');
+    paint.drawImage(image, 0, 0, canvas.width, canvas.height);
+    // Same result as CSS brightness(), and leaves transparent pixels transparent.
+    paint.globalCompositeOperation = 'source-atop';
+    paint.fillStyle = `rgba(0, 0, 0, ${1 - level / 100})`;
+    paint.fillRect(0, 0, canvas.width, canvas.height);
+
+    const type = /\.jpe?g$/i.test(source.split('?')[0]) ? 'image/jpeg' : 'image/webp';
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, type, 0.92));
+    if (!blob) throw new Error('could not encode the dimmed image');
+    return blob;
+}
+
+async function uploadCopy(blob) {
+    const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+    });
+    // A fresh name every time: synced devices cannot collide and no cache can go stale.
+    const unique = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const extension = { 'image/jpeg': 'jpg', 'image/webp': 'webp' }[blob.type] ?? 'png';
+    const response = await postFiles('upload', {
+        name: `${COPY_PREFIX}${unique}.${extension}`,
+        data: dataUrl.slice(dataUrl.indexOf(',') + 1),
+    });
+    if (!response.ok) throw new Error(`upload failed (${response.status})`);
+    const { path } = await response.json();
+    if (!path) throw new Error('upload returned no path');
+    return path;
+}
+
+function postFiles(action, body) {
+    return fetch(`/api/files/${action}`, {
+        method: 'POST',
+        headers: getContext().getRequestHeaders(),
+        body: JSON.stringify(body),
+    });
+}
+
+// Drop copies made for another brightness and the ones not used for longest.
+async function pruneCopies() {
+    if (draggingBrightness) return;
+    const current = local.copies.filter(copy => copy.level === local.brightness);
+    const keep = new Set(current.slice(-MAX_COPIES));
+    for (const copy of local.copies.filter(item => !keep.has(item))) {
+        try {
+            const response = await postFiles('delete', { path: copy.path });
+            if (!response.ok && response.status !== 404) continue; // try again next time
+        } catch {
+            continue;
+        }
+        readyCopies.delete(copy.path);
+        local.copies = local.copies.filter(item => item !== copy);
+        saveLocal();
+    }
+}
+
+function setBrightness(value, dragging) {
+    const level = Math.round(Number(value));
+    local.brightness = Number.isFinite(level) ? Math.min(100, Math.max(MIN_BRIGHTNESS, level)) : 100;
+    draggingBrightness = dragging;
+    $('#device_bg_brightness_value').text(`${local.brightness}%`);
+    apply();
+    if (dragging) return;
+    saveLocal();
+    pruneCopies();
+}
+
 // ---------- applying ----------
 
 const fileCssUrl = file => `url("backgrounds/${encodeURIComponent(file)}")`;
@@ -192,7 +368,7 @@ function isChatLocked() {
     return Boolean(getContext().chatMetadata?.custom_background);
 }
 
-function setBackgroundStyle(value) {
+function setBackgroundStyle({ image: value, filter, pending }) {
     const bg = document.getElementById('bg1');
     if (!bg) return;
     applying = true;
@@ -202,13 +378,16 @@ function setBackgroundStyle(value) {
         probe.style.backgroundImage = value;
         if (bg.style.backgroundImage !== probe.style.backgroundImage) {
             bg.style.backgroundImage = value;
-            // Observer callbacks run later, so drop our own mutation record here.
-            observer?.takeRecords();
-            publishBackdrop();
         }
+        if (bg.style.filter !== filter) bg.style.filter = filter;
+        // Observer callbacks run later, so drop our own mutation records here.
+        observer?.takeRecords();
     } finally {
         applying = false;
     }
+    // Keep the bars as they are while a dimmed copy is on its way, so they don't flash
+    // at full brightness. The host skips the work when nothing changed.
+    if (!pending) publishBackdrop();
 }
 
 function apply() {
@@ -217,7 +396,7 @@ function apply() {
     const file = resolveFile(currentOrientation());
     const blockedByLock = isChatLocked() && !local.overrideChatLock;
 
-    setBackgroundStyle(file && !blockedByLock ? fileCssUrl(file) : hostValue);
+    setBackgroundStyle(dimmed(file && !blockedByLock ? fileCssUrl(file) : hostValue));
 }
 
 // The host rewrites #bg1 on chat switch and when a background is picked. Remember
@@ -227,7 +406,9 @@ function watchBackground() {
     if (!bg || observer) return;
     hostValue = bg.style.backgroundImage;
     observer = new MutationObserver(() => {
-        if (applying) return;
+        // The host also keeps window geometry in this style attribute, so the image may still
+        // be our dimmed copy. That is never something the host asked for.
+        if (applying || bg.style.backgroundImage.includes(COPY_PREFIX)) return;
         hostValue = bg.style.backgroundImage;
         apply();
     });
@@ -358,6 +539,8 @@ function renderControls() {
     }
 
     $('#device_bg_override_lock').prop('checked', local.overrideChatLock);
+    $('#device_bg_brightness').val(local.brightness);
+    $('#device_bg_brightness_value').text(`${local.brightness}%`);
 }
 
 function refresh() {
@@ -394,13 +577,24 @@ function mountPanel() {
     const $controls = $(`
 <div id="device_bg_controls">
     <div id="device_bg_rects"></div>
+    <label class="device_bg_brightness">
+        <span class="device_bg_brightness_title"></span>
+        <input id="device_bg_brightness" class="neo-range-slider" type="range" min="${MIN_BRIGHTNESS}" max="100" step="5" />
+        <span id="device_bg_brightness_value"></span>
+    </label>
     <label class="checkbox_label device_bg_lock">
         <input id="device_bg_override_lock" type="checkbox" />
         <span></span>
     </label>
 </div>`);
     $controls.find('.device_bg_lock span').text(tr('Override chat-locked backgrounds (this device)'));
+    $controls.find('.device_bg_brightness_title').text(tr('Brightness (this device)'));
     $list.after($controls);
+
+    // Dragging previews with the filter only; the copy is made once, on release.
+    $('#device_bg_brightness')
+        .on('input', event => setBrightness(event.target.value, true))
+        .on('change', event => setBrightness(event.target.value, false));
 
     $('#device_bg_override_lock').on('change', function () {
         local.overrideChatLock = this.checked;

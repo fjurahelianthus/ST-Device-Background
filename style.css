@@ -145,3 +145,26 @@
     flex: 1 1 14em;
     font-size: 0.85em;
 }
+
+#device_bg_controls .device_bg_brightness {
+    display: flex;
+    flex: 1 1 14em;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.85em;
+}
+
+#device_bg_controls .device_bg_brightness_title {
+    white-space: nowrap;
+}
+
+#device_bg_controls #device_bg_brightness {
+    flex: 1 1 auto;
+    min-width: 80px;
+    margin: 0;
+}
+
+#device_bg_controls #device_bg_brightness_value {
+    min-width: 3em;
+    text-align: right;
+}

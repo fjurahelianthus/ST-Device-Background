@@ -36,7 +36,11 @@ Open the Backgrounds panel. The tab row is now **Global | Device | Chat**, with 
 
 Folders, search and sort are the native ones. Buttons on a thumbnail (lock, edit, delete...) and bulk-selection mode still behave natively.
 
-Option: **Override chat-locked backgrounds (this device)**. Chat-locked backgrounds live in chat metadata and win by default.
+Options:
+
+- **Brightness (this device)** dims the background. On TauriTavern mobile the status and navigation bar areas are painted natively and ignore CSS filters, so there the extension saves a dimmed copy in `/user/files/` (`device_background_*`) and uses that for both. Old copies are deleted automatically. GIFs stay animated, but the bars behind them are not dimmed.
+- **背景亮度（仅本设备）**:调暗背景。TauriTavern 手机端的状态栏和导航栏由原生层绘制,不吃 CSS 滤镜,所以扩展会在 `/user/files/` 存一张压暗的副本(`device_background_*`),让两边用同一张图,旧副本会自动删除。GIF 会保留动画,但状态栏那一条不会变暗。
+- **Override chat-locked backgrounds (this device)**. Chat-locked backgrounds live in chat metadata and win by default.
 
 ## Install / 安裝
 
